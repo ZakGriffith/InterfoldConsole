@@ -306,14 +306,18 @@ export const FleetTable = ({
                 <td>
                   <Badge kind={pill.kind}>{pill.label}</Badge>
                 </td>
-                {probe.report && (
-                  <td title={sw.title}>
-                    <div className="if-cell-inline">
-                      <Badge kind={sw.kind}>{sw.label}</Badge>
-                      {sw.sub && <span className="if-stat__sub">{sw.sub}</span>}
-                    </div>
-                  </td>
-                )}
+                {/* A node that is exiting is being shut down; its build and liveness are no longer something to act on. */}
+                {probe.report &&
+                  (s?.exitInProgress ? (
+                    <td>-</td>
+                  ) : (
+                    <td title={sw.title}>
+                      <div className="if-cell-inline">
+                        <Badge kind={sw.kind}>{sw.label}</Badge>
+                        {sw.sub && <span className="if-stat__sub">{sw.sub}</span>}
+                      </div>
+                    </td>
+                  ))}
                 {showE3 && (
                   <td title={duty.title}>
                     <div className="if-cell-inline">

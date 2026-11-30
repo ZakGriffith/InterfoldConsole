@@ -172,7 +172,7 @@ export const OfflineNode = () => {
               ["Eligible for sortition (on-chain)", s ? (s.isActive ? "Yes" : "No") : "-"],
               [
                 "Software (probe)",
-                sw ? (
+                sw && !s?.exitInProgress ? (
                   <span key="sw" className="if-actions" style={{ gap: 6 }} title={sw.title}>
                     <Badge kind={sw.kind}>{sw.label}</Badge>
                     {sw.sub && <span className="if-stat__sub">{sw.sub}</span>}
