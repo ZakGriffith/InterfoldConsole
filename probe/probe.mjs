@@ -24,7 +24,14 @@ import { peerIdFromString } from "@libp2p/peer-id";
 import { multiaddr } from "@multiformats/multiaddr";
 
 const MAINNET_NETWORK_ID = "c3e81f904b0a8129dce0a85a8d48958a3ca5ee3aea6c32b623fcf66b35728acb"; // sha256("interfold:p2p-network:v1:mainnet")
-const PROTOCOL_VERSION = 8; // crates/config/protocol-release.toml (v0.19.0 cutover; 4 until v0.18.0)
+// Newest first. A node connects only to peers on its own protocol version, so during a cutover the
+// registered nodes sit on two disjoint networks and the probe joins each of them. `protocol` is the
+// release's protocol version (release notes), `sync` is SYNC_WIRE_MAJOR in crates/net/src/network.rs.
+// Drop the older entry once no tracked node runs it.
+const GENERATIONS = [
+  { release: "0.20.0", protocol: 10, sync: 6 },
+  { release: "0.19.0", protocol: 8, sync: 4 },
+];
 const INTERFOLD_MAINNET = "28cF63B459e6218C69EA97ea7D90541cf648c715"; // deployments/manifest.json -> mainnet.contracts.interfold
 const BOOTSTRAP_DNSADDR = "bootstrap.interfold.network";
 const BOOTSTRAP_FALLBACK = "/ip4/34.192.113.100/udp/9501/quic-v1/p2p/12D3KooWKaXTrbunmUXgnFfDJohaadYxx3QR3MCz9Am8VAV5w3QL";
@@ -44,11 +51,14 @@ const deploymentFingerprint = () => {
   return createHash("sha256").update(chainId).update(Buffer.from(INTERFOLD_MAINNET, "hex")).digest("hex");
 };
 
-const prefix = `interfold/${MAINNET_NETWORK_ID}/protocol/${PROTOCOL_VERSION}`;
-const IDENTIFY_PROTOCOL = `${prefix}/deployments/${deploymentFingerprint()}/1`;
-const KAD_PROTOCOL = `/${prefix}/kad/1.0.0`;
-// A v0.19.0 node accepts a peer only if it speaks kad plus the one sync protocol at SYNC_WIRE_MAJOR (4).
-const ADVERTISED = [KAD_PROTOCOL, `/${prefix}/sync/4.0.0`];
+/** What a node of this generation checks in supports_peer(): the identify string, kad, and its one sync protocol. */
+const protocolsFor = ({ protocol, sync }) => {
+  const prefix = `interfold/${MAINNET_NETWORK_ID}/protocol/${protocol}`;
+  const kad = `/${prefix}/kad/1.0.0`;
+  return { identify: `${prefix}/deployments/${deploymentFingerprint()}/1`, kad, advertised: [kad, `/${prefix}/sync/${sync}.0.0`] };
+};
+// "Same network" in the report means the current release's network, so a node left on the old one reads as behind.
+const CURRENT_IDENTIFY = protocolsFor(GENERATIONS[0]).identify;
 
 const isIp = (h) => /^\d+\.\d+\.\d+\.\d+$/.test(h);
 const hostAddr = ({ host, port }) => multiaddr(`/${isIp(host) ? "ip4" : "dns4"}/${host}/udp/${port ?? 9091}/quic-v1`);
@@ -140,7 +150,7 @@ const summarize = (info) => {
     peerId: info.peerId.toString(),
     agentVersion: info.agentVersion ?? null,
     version: m ? m[1] : null,
-    sameNetwork: info.protocolVersion === IDENTIFY_PROTOCOL,
+    sameNetwork: info.protocolVersion === CURRENT_IDENTIFY,
     protocolVersion: info.protocolVersion ?? null,
     protocols: info.protocols ?? [],
     listenAddrs: (info.listenAddrs ?? []).map(String),
@@ -242,8 +252,9 @@ const probePeerId = async (node, target, known) => {
   }
 };
 
-const main = async () => {
-  const cfg = JSON.parse(await readFile(new URL("./nodes.json", import.meta.url), "utf8"));
+/** Join one generation's network as a peer it accepts, then probe every target from there. */
+const probeGeneration = async (gen, { bootAddrs, known, targets }) => {
+  const { identify: IDENTIFY_PROTOCOL, kad: KAD_PROTOCOL, advertised: ADVERTISED } = protocolsFor(gen);
   const node = await createLibp2p({
     transports: [quic()],
     services: {
@@ -265,15 +276,6 @@ const main = async () => {
   for (const p of ADVERTISED) await node.handle(p, ({ stream }) => stream.close());
   await node.start();
 
-  // Targets: registry first, nodes.json entries override / add (a fixed host beats a lookup).
-  const [latest, registry, bootAddrs] = await Promise.all([latestRelease(), registryPeers(), bootstrapAddrs()]);
-  const targets = new Map();
-  for (const [op, entry] of Object.entries(registry)) targets.set(op.toLowerCase(), { operator: op, peerId: entry.peerId });
-  for (const n of cfg.nodes ?? []) {
-    if (!n.operator || (!n.host && !n.peerId)) continue;
-    targets.set(n.operator.toLowerCase(), { ...targets.get(n.operator.toLowerCase()), ...n });
-  }
-
   // The bootstrap peer is the control: it seeds the DHT and proves the probe itself works.
   let bootstrap = { operator: "bootstrap", via: "host", ok: false, checkedAt: new Date().toISOString(), error: "no address" };
   for (const a of bootAddrs) {
@@ -294,6 +296,11 @@ const main = async () => {
       }
       const info = await node.services.identify.identify(conn, { signal: AbortSignal.timeout(DIAL_TIMEOUT_MS) });
       bootstrap = { operator: "bootstrap", via: "host", host: a, ok: true, rttMs: Date.now() - started, checkedAt: new Date().toISOString(), ...summarize(info), ...(warning && { warning }) };
+      // The bootstrap runs one generation; on the other network it is no seed, and the last report's nodes are.
+      if (info.protocolVersion !== IDENTIFY_PROTOCOL) {
+        await conn.close().catch(() => {});
+        break;
+      }
       // kad-dht only adds a peer by itself when identify reports a public listen address; seed it by hand
       // from the address we actually reached, so peer-ID lookups have somewhere to start.
       await node.peerStore.merge(conn.remotePeer, { multiaddrs: [conn.remoteAddr] });
@@ -305,11 +312,9 @@ const main = async () => {
     }
   }
   // More seeds: every node the last run reached. Keeps the DHT walkable when the bootstrap is down.
-  const known = await lastKnownHosts(cfg.seeds);
-  const seeds = { tried: 0, ok: 0 };
+  let seedsOk = 0;
   await Promise.all(
     [...known.entries()].filter(([, a]) => !bootAddrs.includes(a)).map(async ([peerId, a]) => {
-      seeds.tried++;
       let c;
       try {
         const id = peerIdFromString(peerId);
@@ -318,10 +323,10 @@ const main = async () => {
         if (info.protocolVersion !== IDENTIFY_PROTOCOL) throw new Error("not on this network");
         await node.peerStore.merge(id, { multiaddrs: [c.remoteAddr] });
         await node.services.dht.routingTable.add(id);
-        seeds.ok++; // keep the connection: the DHT walks from here
+        seedsOk++; // keep the connection: the DHT walks from here
       } catch (e) {
         if (c) await c.close().catch(() => {});
-        console.warn(`seed ${a.split("/p2p/")[0]} skipped: ${String(e?.message ?? e).slice(0, 80)}`);
+        console.warn(`protocol ${gen.protocol}: seed ${a.split("/p2p/")[0]} skipped: ${String(e?.message ?? e).slice(0, 80)}`);
       }
     }),
   );
@@ -333,14 +338,48 @@ const main = async () => {
   );
   const dhtPeers = node.services.dht.routingTable.size; // read before stop() empties the table
   await node.stop();
+  return { gen, identify: IDENTIFY_PROTOCOL, bootstrap, seedsOk, dhtPeers, nodes };
+};
+
+const STAGES = ["lookup", "dial", "identify"];
+/**
+ * One target, probed on every generation (newest first): the answer from the network the node is
+ * actually on, else any answer, else the failure that got furthest (a lookup miss on the network
+ * the node is not on says nothing).
+ */
+const pickResult = (attempts) =>
+  attempts.find((a) => a.n.ok && a.n.protocolVersion === a.identify)?.n ??
+  attempts.find((a) => a.n.ok)?.n ??
+  attempts.map((a) => a.n).sort((a, b) => STAGES.indexOf(b.stage) - STAGES.indexOf(a.stage))[0];
+
+const main = async () => {
+  const cfg = JSON.parse(await readFile(new URL("./nodes.json", import.meta.url), "utf8"));
+  // Targets: registry first, nodes.json entries override / add (a fixed host beats a lookup).
+  const [latest, registry, bootAddrs] = await Promise.all([latestRelease(), registryPeers(), bootstrapAddrs()]);
+  const targets = new Map();
+  for (const [op, entry] of Object.entries(registry)) targets.set(op.toLowerCase(), { operator: op, peerId: entry.peerId });
+  for (const n of cfg.nodes ?? []) {
+    if (!n.operator || (!n.host && !n.peerId)) continue;
+    targets.set(n.operator.toLowerCase(), { ...targets.get(n.operator.toLowerCase()), ...n });
+  }
+  const known = await lastKnownHosts(cfg.seeds);
+
+  const runs = await Promise.all(GENERATIONS.map((gen) => probeGeneration(gen, { bootAddrs, known, targets })));
+  const nodes = runs[0].nodes.map((_, i) => pickResult(runs.map((r) => ({ identify: r.identify, n: r.nodes[i] }))));
+  // The bootstrap answers identify on either network; report the run whose network it is on.
+  const bootstrap = (runs.find((r) => r.bootstrap.ok && r.bootstrap.protocolVersion === r.identify) ?? runs.find((r) => r.bootstrap.ok) ?? runs[0]).bootstrap;
+  const seeds = { tried: [...known.values()].filter((a) => !bootAddrs.includes(a)).length, ok: runs.reduce((s, r) => s + r.seedsOk, 0) };
+  const dhtPeers = runs.reduce((s, r) => s + r.dhtPeers, 0);
 
   const result = {
     generatedAt: new Date().toISOString(),
     latestRelease: latest,
-    identifyProtocol: IDENTIFY_PROTOCOL,
+    identifyProtocol: CURRENT_IDENTIFY,
     registry: Object.keys(registry).length,
     dhtPeers,
     seeds,
+    // Per protocol version: how many peers each network's DHT held and how many seeds answered there.
+    generations: runs.map((r) => ({ ...r.gen, dhtPeers: r.dhtPeers, seeds: r.seedsOk, bootstrap: r.bootstrap.ok && r.bootstrap.protocolVersion === r.identify })),
     bootstrap,
     nodes,
     // Carried forward run to run, so a bad run (bootstrap down, nothing reached) does not forget where the nodes were.
