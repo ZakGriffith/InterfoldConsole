@@ -74,10 +74,10 @@ export const useLockStates = (tokenIds: readonly bigint[]) => {
       const holder = own?.status === "success" ? (own.result as Address) : undefined;
       const entry =
         ticket?.status === "success"
-          ? (ticket.result as { holder: Address; queuedAt: bigint; cooldown: bigint })
+          ? (ticket.result as { holder: Address; queuedAt: bigint; minCooldown: bigint })
           : undefined;
       const queued = !!entry && !sameAddr(entry.holder, zeroAddress);
-      const exitDate = queued ? Number(entry.queuedAt + entry.cooldown) : undefined;
+      const exitDate = queued ? Number(entry.queuedAt + entry.minCooldown) : undefined;
       const canExit = exitable?.status === "success" && exitable.result === true;
       const approved = appr?.status === "success" && sameAddr(appr.result as Address, GOVERNANCE.escrow.address);
       const phase: LockPhase = !holder

@@ -160,8 +160,9 @@ export const GOVERNANCE = {
   exitQueue: {
     address: "0x8095C0B90Be4abCBF5CA7371f588fe1637E02b7f",
     abi: parseAbi([
-      // The entry has more fields; the first three are all the console needs (exit ends at queuedAt + cooldown).
-      "function queue(uint256 tokenId) view returns ((address holder, uint48 queuedAt, uint48 cooldown))",
+      // TicketV2 has more fields (cooldown, fee params, slope); the first three are all the console needs.
+      // canExit is block.timestamp - queuedAt >= minCooldown, so that is the end date to show.
+      "function queue(uint256 tokenId) view returns ((address holder, uint48 queuedAt, uint48 minCooldown))",
       "function canExit(uint256 tokenId) view returns (bool)",
       "function cooldown() view returns (uint48)",
       "function feePercent() view returns (uint256)",
