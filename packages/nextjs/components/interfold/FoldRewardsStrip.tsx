@@ -151,6 +151,9 @@ const WhereItLives = ({
   const count = (phase: LockState["phase"]) => locks.filter(l => byId.get(l.tokenId)?.phase === phase).length;
   const cooldownDays = fmtCooldown(states?.cooldown ?? 30 * 86_400);
   const stillLocked = locks.filter(l => byId.get(l.tokenId)?.phase === "locked");
+  const withdrawable = locks.filter(l => byId.get(l.tokenId)?.phase === "withdrawable");
+  // One transaction for several locks: a Safe proposes a MultiSend, a wallet sends an EIP-5792 batch.
+  const canBatch = ownerIsContract ? isSafe : true;
   const nextExit = locks
     .map(l => byId.get(l.tokenId))
     .filter((s): s is LockState => !!s && s.phase === "exiting" && !!s.exitDate)
@@ -234,8 +237,11 @@ const WhereItLives = ({
               </tbody>
             </table>
           </div>
-          {ownerIsContract && isSafe && stillLocked.length > 1 && (
-            <ExitAllBatch owner={owner} locks={stillLocked} states={byId} />
+          {canBatch && stillLocked.length > 1 && (
+            <LockBatch step="exit" owner={owner} locks={stillLocked} states={byId} viaSafe={ownerIsContract} />
+          )}
+          {canBatch && withdrawable.length > 1 && (
+            <LockBatch step="withdraw" owner={owner} locks={withdrawable} states={byId} viaSafe={ownerIsContract} />
           )}
         </Disclosure>
       )}
@@ -315,19 +321,38 @@ const LockRow = ({
   );
 };
 
-/** Every still-locked lock's approve + beginWithdrawal as one Safe transaction, with the file fallback. */
-const ExitAllBatch = ({
+/**
+ * One step for several locks as one transaction: approve + beginWithdrawal for every still-locked lock
+ * ("exit"), or withdraw for every lock whose cooldown is over ("withdraw"). A Safe proposes it as a
+ * MultiSend, with the Transaction Builder file as fallback; a wallet sends it as an EIP-5792 batch,
+ * and one that cannot is pointed back at the per-lock buttons.
+ */
+const LockBatch = ({
+  step,
   owner,
   locks,
   states,
+  viaSafe,
 }: {
+  step: "exit" | "withdraw";
   owner: Address;
   locks: FoldPayout[];
   states: Map<bigint, LockState>;
+  viaSafe: boolean;
 }) => {
   const b = useSafeBatch();
   const [createdAt] = useState(() => Date.now());
   const calls: BatchCall[] = locks.flatMap(l => {
+    if (step === "withdraw")
+      return [
+        makeCall(
+          GOVERNANCE.escrow.address,
+          GOVERNANCE.escrow.abi as Abi,
+          "withdraw",
+          [l.tokenId],
+          `Withdraw lock #${l.tokenId} (${fmtTokens(l.amount, "FOLD")})`,
+        ),
+      ];
     const out: BatchCall[] = [];
     if (!states.get(l.tokenId)?.approved)
       out.push(
@@ -356,13 +381,16 @@ const ExitAllBatch = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   const total = locks.reduce((t, l) => t + l.amount, 0n);
-  const name = `Start FOLD reward exit (${locks.length} locks)`;
+  const exit = step === "exit";
+  const name = exit
+    ? `Start FOLD reward exit (${locks.length} locks)`
+    : `Withdraw FOLD rewards (${locks.length} locks)`;
   const download = () => {
     const json = txBuilderJson(calls, owner, name, calls.map(c => c.summary).join("; "), createdAt);
     const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
     const a = document.createElement("a");
     a.href = url;
-    a.download = "fold-reward-exit.json";
+    a.download = exit ? "fold-reward-exit.json" : "fold-reward-withdraw.json";
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -371,29 +399,40 @@ const ExitAllBatch = ({
     <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
       <div className="if-actions">
         <button type="button" className="if-btn if-btn--primary" disabled={b.busy} onClick={() => b.propose(calls)}>
-          {b.busy ? <span className="if-spinner" /> : null} Start the exit for all {locks.length} locks · one Safe
-          transaction
+          {b.busy ? <span className="if-spinner" /> : null}{" "}
+          {exit ? `Start the exit for all ${locks.length} locks` : `Withdraw all ${locks.length} locks`} · one{" "}
+          {viaSafe ? "Safe transaction" : "transaction"}
         </button>
-        <button type="button" className="if-btn if-btn--ghost if-btn--sm" onClick={download}>
-          Download batch file
-        </button>
+        {viaSafe && (
+          <button type="button" className="if-btn if-btn--ghost if-btn--sm" onClick={download}>
+            Download batch file
+          </button>
+        )}
         <span className="if-action__hint">
-          {calls.length} calls; {fmtTokens(total, "FOLD")} stops voting and starts its cooldown.
+          {calls.length} calls;{" "}
+          {exit
+            ? `${fmtTokens(total, "FOLD")} stops voting and starts its cooldown.`
+            : `${fmtTokens(total, "FOLD")} is paid out to this ${viaSafe ? "Safe" : "wallet"}.`}
         </span>
       </div>
       {b.status === "sim-fail" && <Note kind="bad">{b.error}</Note>}
-      {b.status === "awaiting-wallet" && <Note>Confirm the batch in Safe{"{Wallet}"}.</Note>}
-      {b.status === "proposed" && (
-        <Note kind="good">
-          Proposed {b.id && <TxLink hash={b.id} href={safeTx(owner, b.id)} />}. Collect signatures in the{" "}
-          <a className="if-link" href={safeQueue(owner)} target="_blank" rel="noreferrer">
-            Safe queue
-          </a>
-          ; the table above updates once it executes.
-        </Note>
-      )}
+      {b.status === "awaiting-wallet" && <Note>Confirm the batch in {viaSafe ? "Safe{Wallet}" : "your wallet"}.</Note>}
+      {b.status === "proposed" &&
+        (viaSafe ? (
+          <Note kind="good">
+            Proposed {b.id && <TxLink hash={b.id} href={safeTx(owner, b.id)} />}. Collect signatures in the{" "}
+            <a className="if-link" href={safeQueue(owner)} target="_blank" rel="noreferrer">
+              Safe queue
+            </a>
+            ; the table above updates once it executes.
+          </Note>
+        ) : (
+          <Note kind="good">Sent. The table above updates within a minute of the transaction confirming.</Note>
+        ))}
       {b.status === "error" && <Note kind="bad">{b.error}</Note>}
-      <span className="if-stat__sub">Proposing as {shortAddr(owner)}.</span>
+      <span className="if-stat__sub">
+        {viaSafe ? "Proposing" : "Sending"} as {shortAddr(owner)}.
+      </span>
     </div>
   );
 };

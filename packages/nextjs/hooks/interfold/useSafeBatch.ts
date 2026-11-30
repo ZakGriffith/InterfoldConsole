@@ -22,7 +22,7 @@ export type CallResult = { ok: boolean; gasUsed: bigint; error?: string };
  *    caller falls back to the Transaction Builder JSON export.
  */
 export const useSafeBatch = () => {
-  const { owner } = useConsole();
+  const { owner, ownerIsContract } = useConsole();
   const publicClient = usePublicClient({ chainId: CHAIN_ID });
   const { sendCallsAsync } = useSendCalls();
   const queryClient = useQueryClient();
@@ -81,13 +81,15 @@ export const useSafeBatch = () => {
         const msg = parseContractError(e);
         setError(
           /not support|unsupported|does not exist|Method not found|5792|sendCalls/i.test(msg)
-            ? "This connector cannot batch (no EIP-5792). Download the Transaction Builder JSON below and upload it in Safe → Apps → Transaction Builder instead."
+            ? ownerIsContract
+              ? "This connector cannot batch (no EIP-5792). Download the Transaction Builder JSON below and upload it in Safe → Apps → Transaction Builder instead."
+              : "This wallet cannot send several calls as one transaction (no EIP-5792). Send the steps one at a time with the buttons above instead."
             : msg,
         );
         setStatus("error");
       }
     },
-    [simulate, sendCallsAsync, queryClient],
+    [simulate, sendCallsAsync, queryClient, ownerIsContract],
   );
 
   const reset = useCallback(() => {
